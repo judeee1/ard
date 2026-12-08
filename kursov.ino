@@ -18,7 +18,7 @@ const int   PL_W = 14, PL_H = 14;
 const float GRAV = 0.42f;
 const float JUMP_V = -9.8f;
 
-// Если персонаж едет не в ту сторону - поставьте -1.0f / 1.0f
+
 const float TILT_SIGN = -1.0f;
 const float TILT_GAIN = 9.0f;
 const float MAX_VX = 6.0f;
@@ -777,6 +777,166 @@ bool swUpdate() {
   return true;
 }
 
+// ======================= Beer Pour =======================
+// Зажать A - пиво льется, отпустить - стоп. Налить до красной отметки.
+// 5 раундов, чем точнее, тем больше очков (макс 100 за раунд)
+
+const int BP_ROUNDS = 5;
+const int BP_GX = 37, BP_GW = 61;   // стакан: x и ширина
+const int BP_GB = 220, BP_GH = 110; // низ стакана и внутренняя высота
+
+enum BpState { BP_READY, BP_POUR, BP_RESULT, BP_END };
+BpState bpState = BP_READY;
+float bpLevel = 0;
+int   bpTarget = 60, bpRound = 1, bpScore = 0, bpPts = 0, bpBest = 0;
+bool  bpSpill = false;
+uint32_t bpStateAt = 0;
+
+void bpNewRound() {
+  bpLevel = 0;
+  bpTarget = random(30, BP_GH - 12);
+  bpSpill = false;
+  bpState = BP_READY;
+}
+
+void bpStart() {
+  bpBest = prefs.getInt("bp_best", 0);
+  bpRound = 1;
+  bpScore = 0;
+  bpNewRound();
+}
+
+void bpFinishPour() {
+  int diff = abs((int)bpLevel - bpTarget);
+  bpPts = bpSpill ? 0 : max(0, 100 - diff * 10);
+  bpScore += bpPts;
+  bpState = BP_RESULT;
+  bpStateAt = millis();
+  M5.Speaker.tone(bpPts >= 80 ? 1800 : (bpPts > 0 ? 1000 : 200), 150);
+}
+
+void bpDraw() {
+  uint16_t beer = canvas.color565(240, 170, 20);
+  uint16_t foam = canvas.color565(255, 250, 230);
+  canvas.fillSprite(canvas.color565(50, 30, 20));
+
+  // кран
+  canvas.fillRoundRect(W / 2 - 16, 14, 32, 18, 4, canvas.color565(170, 170, 180));
+  canvas.fillRect(W / 2 - 4, 32, 8, 12, canvas.color565(120, 120, 130));
+
+  // пиво в стакане
+  int lvl = (int)bpLevel;
+  if (lvl > 0) {
+    int h = min(lvl, BP_GH);
+    canvas.fillRect(BP_GX + 2, BP_GB - h, BP_GW - 4, h, beer);
+    if (bpState != BP_POUR) canvas.fillRect(BP_GX + 2, BP_GB - h - 3, BP_GW - 4, 3, foam);
+  }
+
+  // струя
+  if (bpState == BP_POUR) {
+    int surf = BP_GB - min(lvl, BP_GH);
+    canvas.fillRect(W / 2 - 2, 44, 4, surf - 44, beer);
+    if (bpSpill) { // перелив
+      canvas.fillRect(BP_GX + BP_GW - 2, BP_GB - BP_GH, 4, BP_GH, beer);
+      canvas.fillRect(BP_GX - 2, BP_GB - BP_GH, 4, BP_GH, beer);
+    }
+  }
+
+  // стакан
+  canvas.drawRect(BP_GX, BP_GB - BP_GH, BP_GW, BP_GH + 1, WHITE);
+  canvas.drawRect(BP_GX + 1, BP_GB - BP_GH + 1, BP_GW - 2, BP_GH - 1, canvas.color565(160, 160, 170));
+
+  // отметка (скрыта в момент результата - показываем точнее)
+  int ty = BP_GB - bpTarget;
+  canvas.drawLine(BP_GX - 8, ty, BP_GX + BP_GW + 8, ty, RED);
+  canvas.drawLine(BP_GX - 8, ty + 1, BP_GX + BP_GW + 8, ty + 1, RED);
+  canvas.fillTriangle(BP_GX - 12, ty - 4, BP_GX - 12, ty + 5, BP_GX - 4, ty, RED);
+  canvas.fillTriangle(BP_GX + BP_GW + 12, ty - 4, BP_GX + BP_GW + 12, ty + 5, BP_GX + BP_GW + 4, ty, RED);
+
+  // верхняя панель
+  char buf[32];
+  canvas.setTextDatum(top_left);
+  canvas.setTextSize(1);
+  canvas.setTextColor(WHITE);
+  canvas.setCursor(3, 3);
+  canvas.printf("Round %d/%d", min(bpRound, BP_ROUNDS), BP_ROUNDS);
+  canvas.setCursor(3, 14);
+  canvas.printf("Score %d", bpScore);
+
+  canvas.setTextDatum(middle_center);
+  if (bpState == BP_READY) {
+    canvas.setTextSize(1);
+    canvas.setTextColor(YELLOW);
+    canvas.drawString("Hold A to pour", W / 2, 70);
+  }
+  if (bpState == BP_RESULT) {
+    int diff = abs((int)bpLevel - bpTarget);
+    canvas.setTextSize(2);
+    if (bpSpill) { canvas.setTextColor(RED); canvas.drawString("SPILLED!", W / 2, 60); }
+    else if (diff <= 1) { canvas.setTextColor(GREEN); canvas.drawString("PERFECT!", W / 2, 60); }
+    else if (diff <= 5) { canvas.setTextColor(YELLOW); canvas.drawString("Good", W / 2, 60); }
+    else { canvas.setTextColor(canvas.color565(200, 200, 200)); canvas.drawString(bpLevel < bpTarget ? "Too low" : "Too much", W / 2, 60); }
+    canvas.setTextSize(1);
+    canvas.setTextColor(WHITE);
+    snprintf(buf, sizeof(buf), "+%d   (A: next)", bpPts);
+    canvas.drawString(buf, W / 2, 84);
+  }
+  if (bpState == BP_END) {
+    canvas.fillRoundRect(8, 70, 119, 80, 6, NAVY);
+    canvas.setTextColor(WHITE);
+    canvas.setTextSize(2);
+    canvas.drawString("FINISH", W / 2, 88);
+    canvas.setTextSize(1);
+    snprintf(buf, sizeof(buf), "Score: %d / %d", bpScore, BP_ROUNDS * 100);
+    canvas.drawString(buf, W / 2, 110);
+    snprintf(buf, sizeof(buf), "Best: %d", bpBest);
+    canvas.drawString(buf, W / 2, 124);
+    canvas.drawString("A: again   B: menu", W / 2, 140);
+  }
+  canvas.setTextDatum(top_left);
+}
+
+bool bpUpdate() {
+  uint32_t now = millis();
+
+  if (bpState == BP_READY) {
+    if (M5.BtnA.wasPressed()) bpState = BP_POUR;
+  }
+  else if (bpState == BP_POUR) {
+    if (M5.BtnA.isPressed()) {
+      bpLevel += 1.0f + random(0, 6) / 10.0f;   // скорость налива (чуть плавает)
+      if (bpLevel >= BP_GH) {                   // перелил
+        bpLevel = BP_GH;ф
+        bpSpill = true;
+        bpFinishPour();
+      }
+    } else {
+      bpFinishPour();
+    }
+  }
+  else if (bpState == BP_RESULT) {
+    if (now - bpStateAt > 300 && M5.BtnA.wasPressed()) {
+      if (bpRound >= BP_ROUNDS) {
+        if (bpScore > bpBest) { bpBest = bpScore; prefs.putInt("bp_best", bpBest); }
+        bpState = BP_END;
+        bpStateAt = now;
+      } else {
+        bpRound++;
+        bpNewRound();
+      }
+    }
+  }
+  else if (bpState == BP_END) {
+    if (now - bpStateAt > 500) {
+      if (M5.BtnA.wasPressed()) bpStart();
+      else if (M5.BtnB.wasPressed()) return false;
+    }
+  }
+
+  bpDraw();
+  return true;
+}
+
 // ======================= Меню игр =======================
 struct Game {
   const char* name;
@@ -789,6 +949,7 @@ Game games[] = {
   { "Slots",       slotStart, slotUpdate },
   { "Flappy Bird", fbStart,   fbUpdate },
   { "Space Wars",  swStart,   swUpdate },
+  { "Beer Pour",   bpStart,   bpUpdate }, 
 };
 const int GAME_N = sizeof(games) / sizeof(games[0]);
 
